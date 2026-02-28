@@ -28,6 +28,16 @@
 #define MSLGS_HAS_NEON 0
 #endif
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#define MSLGS_HAS_GCD 1
+#else
+#define MSLGS_HAS_GCD 0
+#endif
+
+// GCD 并行分块的最小粒度
+static constexpr size_t GCD_SH_GRAIN = 4096;
+
 namespace mslgs {
 
 // ============================================================================
@@ -126,7 +136,46 @@ static inline void sh_dot_neon(const float basis[16],
 #endif  // MSLGS_HAS_NEON
 
 // ============================================================================
-// 核心 SH 颜色预计算
+// 内部: 对单个高斯计算 SH 颜色（可从任意线程调用）
+// ============================================================================
+
+static inline void eval_sh_single(GaussianHotPayload& g,
+                                  const GaussianColdPayload* cold,
+                                  uint32_t idx,
+                                  float cam_x, float cam_y, float cam_z,
+                                  int sh_degree,
+                                  const float* f_dc) {
+    float dx = g.position[0] - cam_x;
+    float dy = g.position[1] - cam_y;
+    float dz = g.position[2] - cam_z;
+    float inv_len = 1.0f / std::sqrt(std::max(dx*dx + dy*dy + dz*dz, 1e-8f));
+    dx *= inv_len; dy *= inv_len; dz *= inv_len;
+
+    float basis[16];
+    eval_sh_basis(dx, dy, dz, sh_degree, basis);
+
+    float dc_rgb[3];
+    if (f_dc) {
+        dc_rgb[0] = f_dc[idx * 3 + 0];
+        dc_rgb[1] = f_dc[idx * 3 + 1];
+        dc_rgb[2] = f_dc[idx * 3 + 2];
+    } else {
+        dc_rgb[0] = (g.base_color[0] - 0.5f) / SH_C0;
+        dc_rgb[1] = (g.base_color[1] - 0.5f) / SH_C0;
+        dc_rgb[2] = (g.base_color[2] - 0.5f) / SH_C0;
+    }
+
+    if (sh_degree == 0 || !cold) {
+        g.base_color[0] = std::clamp(SH_C0 * dc_rgb[0] + 0.5f, 0.0f, 1.0f);
+        g.base_color[1] = std::clamp(SH_C0 * dc_rgb[1] + 0.5f, 0.0f, 1.0f);
+        g.base_color[2] = std::clamp(SH_C0 * dc_rgb[2] + 0.5f, 0.0f, 1.0f);
+    } else {
+        sh_dot_neon(basis, dc_rgb, cold[idx].sh_rest, sh_degree, g.base_color);
+    }
+}
+
+// ============================================================================
+// 核心 SH 颜色预计算 (GCD 多线程)
 // ============================================================================
 
 void eval_sh_colors(GaussianHotPayload* hot,
@@ -138,10 +187,10 @@ void eval_sh_colors(GaussianHotPayload* hot,
                     SHEvalStats& stats) {
     auto t_start = std::chrono::high_resolution_clock::now();
 
-    stats.count = (uint32_t)active_indices.size();
+    size_t N = active_indices.size();
+    stats.count = (uint32_t)N;
     stats.degree = sh_degree;
 
-    // Clamp degree
     if (sh_degree < 0) sh_degree = 0;
     if (sh_degree > 3) sh_degree = 3;
 
@@ -149,47 +198,33 @@ void eval_sh_colors(GaussianHotPayload* hot,
     float cam_y = camera_pos[1];
     float cam_z = camera_pos[2];
 
-    for (uint32_t idx : active_indices) {
-        GaussianHotPayload& g = hot[idx];
+    const uint32_t* indices_ptr = active_indices.data();
 
-        // --- 计算视线方向: normalize(position - camera_pos) ---
-        float dx = g.position[0] - cam_x;
-        float dy = g.position[1] - cam_y;
-        float dz = g.position[2] - cam_z;
-        float inv_len = 1.0f / std::sqrt(std::max(dx*dx + dy*dy + dz*dz, 1e-8f));
-        dx *= inv_len;
-        dy *= inv_len;
-        dz *= inv_len;
+#if MSLGS_HAS_GCD
+    if (N >= GCD_SH_GRAIN) {
+        // ============ GCD 多线程路径 ============
+        // 分块调度: 每块 GCD_SH_GRAIN 个元素，减少 dispatch 开销
+        size_t num_blocks = std::min((size_t)64, (N + GCD_SH_GRAIN - 1) / GCD_SH_GRAIN);
+        size_t block_sz = (N + num_blocks - 1) / num_blocks;
 
-        // --- 计算 SH 基底值 ---
-        float basis[16];
-        eval_sh_basis(dx, dy, dz, sh_degree, basis);
-
-        // --- 获取 DC 系数 ---
-        // 如果提供了 f_dc 数组，直接使用
-        // 否则从 base_color 反推 (base_color = SH_C0 * f_dc + 0.5)
-        float dc_rgb[3];
-        if (f_dc) {
-            dc_rgb[0] = f_dc[idx * 3 + 0];
-            dc_rgb[1] = f_dc[idx * 3 + 1];
-            dc_rgb[2] = f_dc[idx * 3 + 2];
-        } else {
-            // 反推: f_dc = (base_color - 0.5) / SH_C0
-            dc_rgb[0] = (g.base_color[0] - 0.5f) / SH_C0;
-            dc_rgb[1] = (g.base_color[1] - 0.5f) / SH_C0;
-            dc_rgb[2] = (g.base_color[2] - 0.5f) / SH_C0;
-        }
-
-        // --- 计算最终颜色 ---
-        if (sh_degree == 0 || !cold) {
-            // DC-only: 已经在 base_color 中，跳过
-            // 但如果显式调用也重新计算保持一致
-            g.base_color[0] = std::clamp(SH_C0 * dc_rgb[0] + 0.5f, 0.0f, 1.0f);
-            g.base_color[1] = std::clamp(SH_C0 * dc_rgb[1] + 0.5f, 0.0f, 1.0f);
-            g.base_color[2] = std::clamp(SH_C0 * dc_rgb[2] + 0.5f, 0.0f, 1.0f);
-        } else {
-            sh_dot_neon(basis, dc_rgb, cold[idx].sh_rest, sh_degree,
-                        g.base_color);
+        dispatch_apply(num_blocks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                       ^(size_t b) {
+            size_t start = b * block_sz;
+            size_t end   = std::min(start + block_sz, N);
+            for (size_t i = start; i < end; ++i) {
+                uint32_t idx = indices_ptr[i];
+                eval_sh_single(hot[idx], cold, idx, cam_x, cam_y, cam_z,
+                               sh_degree, f_dc);
+            }
+        });
+    } else
+#endif
+    {
+        // ============ 单线程路径 ============
+        for (size_t i = 0; i < N; ++i) {
+            uint32_t idx = indices_ptr[i];
+            eval_sh_single(hot[idx], cold, idx, cam_x, cam_y, cam_z,
+                           sh_degree, f_dc);
         }
     }
 

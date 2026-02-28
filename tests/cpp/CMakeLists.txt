@@ -43,3 +43,13 @@ add_test(NAME metal_context_uma COMMAND test_metal_context)
 add_executable(test_cpu_pipeline test_cpu_pipeline.cpp)
 target_link_libraries(test_cpu_pipeline PRIVATE mslgs_engine)
 add_test(NAME cpu_pipeline_e2e COMMAND test_cpu_pipeline)
+
+# ---------------------------------------------------------------------------
+# test_gpu_projection — GPU 投影管线 + GCD 多核基准验证
+# ---------------------------------------------------------------------------
+add_executable(test_gpu_projection test_gpu_projection.cpp)
+target_link_libraries(test_gpu_projection PRIVATE mslgs_engine)
+target_compile_definitions(test_gpu_projection PRIVATE
+    MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+)
+add_test(NAME gpu_projection_e2e COMMAND test_gpu_projection)

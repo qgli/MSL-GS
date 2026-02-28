@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <chrono>
 #include <algorithm>
+#include <cstring>
+#include <vector>
 
 #if defined(__aarch64__) || defined(__arm64__)
 #include <arm_neon.h>
@@ -18,6 +20,16 @@
 #else
 #define MSLGS_HAS_NEON 0
 #endif
+
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#define MSLGS_HAS_GCD 1
+#else
+#define MSLGS_HAS_GCD 0
+#endif
+
+// GCD 并行分块的最小粒度 — 小于此值不值得多线程
+static constexpr size_t GCD_CULL_GRAIN = 4096;
 
 namespace mslgs {
 
@@ -182,7 +194,6 @@ void frustum_cull(const GaussianHotPayload* hot,
     stats.culled_opacity = 0;
 
     active_indices.clear();
-    active_indices.reserve(count);
 
     if (!hot || count == 0) {
         auto t_end = std::chrono::high_resolution_clock::now();
@@ -199,7 +210,6 @@ void frustum_cull(const GaussianHotPayload* hot,
         extract_frustum_planes(vp, planes);
     }
 
-    // --- 逐图元剔除 ---
     const float near = config.near_clip;
     const float far_ = config.far_clip;
     const float sigma_mult = config.radius_multiplier;
@@ -207,49 +217,129 @@ void frustum_cull(const GaussianHotPayload* hot,
     const bool do_opacity = config.enable_opacity;
     const float opacity_thresh = config.opacity_threshold;
 
-    for (size_t i = 0; i < count; ++i) {
-        const GaussianHotPayload& g = hot[i];
+#if MSLGS_HAS_GCD
+    if (count >= GCD_CULL_GRAIN) {
+        // ============ GCD 多线程路径 ============
+        // 策略: 每个 block 独立收集本地结果 + 本地统计，最后合并
+        size_t num_blocks = std::min((size_t)64, (count + GCD_CULL_GRAIN - 1) / GCD_CULL_GRAIN);
+        size_t block_size = (count + num_blocks - 1) / num_blocks;
 
-        // Level 0: 不透明度剔除
-        if (do_opacity && g.opacity < opacity_thresh) {
-            stats.culled_opacity++;
-            continue;
+        // 为每个 block 分配本地缓冲区
+        std::vector<std::vector<uint32_t>> local_indices(num_blocks);
+        struct LocalStats {
+            uint32_t culled_depth   = 0;
+            uint32_t culled_frustum = 0;
+            uint32_t culled_opacity = 0;
+        };
+        std::vector<LocalStats> local_stats(num_blocks);
+
+        for (size_t b = 0; b < num_blocks; ++b) {
+            size_t start = b * block_size;
+            size_t end = std::min(start + block_size, count);
+            local_indices[b].reserve(end - start);
         }
 
-        // Level 1: 深度剔除 — 变换到相机空间
-        float cx, cy, cz;
-        mat4_transform_point_neon(camera.view_matrix,
-                                  g.position[0], g.position[1], g.position[2],
-                                  cx, cy, cz);
+        // C-style 数组不能被 ObjC block 直接捕获，用指针传递
+        const float (*planes_ptr)[4] = planes;
 
-        if (cz < near || cz > far_) {
-            stats.culled_depth++;
-            continue;
-        }
+        // ObjC block 以 const 值捕获所有变量。通过 .data() 提取裸指针，
+        // 块内通过此指针访问的数据仍为可变。
+        std::vector<uint32_t>* li_arr = local_indices.data();
+        LocalStats* ls_arr = local_stats.data();
 
-        // Level 2: 视锥平面测试（包围球）
-        if (do_frustum) {
-            float radius = estimate_bounding_radius(g.cov3d_col1, g.cov3d_col2,
-                                                     sigma_mult);
+        dispatch_apply(num_blocks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                       ^(size_t b) {
+            size_t start = b * block_size;
+            size_t end = std::min(start + block_size, count);
+            std::vector<uint32_t>& li = li_arr[b];
+            LocalStats& ls = ls_arr[b];
 
-            // 在世界空间测试包围球 vs 6 个视锥平面
-            bool outside = false;
-            for (int p = 0; p < 6; ++p) {
-                float dist = plane_distance(planes[p],
-                                            g.position[0], g.position[1], g.position[2]);
-                if (dist < -radius) {
-                    outside = true;
-                    break;
+            for (size_t i = start; i < end; ++i) {
+                const GaussianHotPayload& g = hot[i];
+
+                if (do_opacity && g.opacity < opacity_thresh) {
+                    ls.culled_opacity++;
+                    continue;
                 }
+
+                float cx, cy, cz;
+                mat4_transform_point_neon(camera.view_matrix,
+                                          g.position[0], g.position[1], g.position[2],
+                                          cx, cy, cz);
+
+                if (cz < near || cz > far_) {
+                    ls.culled_depth++;
+                    continue;
+                }
+
+                if (do_frustum) {
+                    float radius = estimate_bounding_radius(g.cov3d_col1, g.cov3d_col2,
+                                                             sigma_mult);
+                    bool outside = false;
+                    for (int p = 0; p < 6; ++p) {
+                        float dist = plane_distance(planes_ptr[p],
+                                                    g.position[0], g.position[1], g.position[2]);
+                        if (dist < -radius) { outside = true; break; }
+                    }
+                    if (outside) { ls.culled_frustum++; continue; }
+                }
+
+                li.push_back((uint32_t)i);
             }
-            if (outside) {
-                stats.culled_frustum++;
+        });
+
+        // --- 合并结果 ---
+        size_t total_survived = 0;
+        for (size_t b = 0; b < num_blocks; ++b) {
+            total_survived += local_indices[b].size();
+            stats.culled_depth   += local_stats[b].culled_depth;
+            stats.culled_frustum += local_stats[b].culled_frustum;
+            stats.culled_opacity += local_stats[b].culled_opacity;
+        }
+
+        active_indices.reserve(total_survived);
+        for (size_t b = 0; b < num_blocks; ++b) {
+            active_indices.insert(active_indices.end(),
+                                 local_indices[b].begin(), local_indices[b].end());
+        }
+    } else
+#endif  // MSLGS_HAS_GCD
+    {
+        // ============ 单线程路径 ============
+        active_indices.reserve(count);
+
+        for (size_t i = 0; i < count; ++i) {
+            const GaussianHotPayload& g = hot[i];
+
+            if (do_opacity && g.opacity < opacity_thresh) {
+                stats.culled_opacity++;
                 continue;
             }
-        }
 
-        // 存活
-        active_indices.push_back((uint32_t)i);
+            float cx, cy, cz;
+            mat4_transform_point_neon(camera.view_matrix,
+                                      g.position[0], g.position[1], g.position[2],
+                                      cx, cy, cz);
+
+            if (cz < near || cz > far_) {
+                stats.culled_depth++;
+                continue;
+            }
+
+            if (do_frustum) {
+                float radius = estimate_bounding_radius(g.cov3d_col1, g.cov3d_col2,
+                                                         sigma_mult);
+                bool outside = false;
+                for (int p = 0; p < 6; ++p) {
+                    float dist = plane_distance(planes[p],
+                                                g.position[0], g.position[1], g.position[2]);
+                    if (dist < -radius) { outside = true; break; }
+                }
+                if (outside) { stats.culled_frustum++; continue; }
+            }
+
+            active_indices.push_back((uint32_t)i);
+        }
     }
 
     stats.survived_count = (uint32_t)active_indices.size();
