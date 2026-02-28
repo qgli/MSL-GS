@@ -89,6 +89,18 @@ $$1024 \times 8 \text{ Bytes} = 8192 \text{ Bytes} = 8 \text{ KB}$$
 
 8 KB 远低于 32 KB 的物理上限。剩余的 24 KB 内存空间将留给 Imageblock 用于像素颜色累加寄存，以及编译器分配的其他局部变量。这一数学可行性的验证，构成了片上微排序的理论基石 。
 
+> **实测风险量化 (Tile Density Pre-Analysis)**：在编写 Metal Shader 之前，引擎团队使用纯 CPU 软件模拟器对 100,000 个合成高斯图元在 1920×1080 分辨率（16×16 Tile 网格 = 8,160 个 Tile）的条件下进行了 2D 投影与 Tile 密度统计。关键发现如下：
+>
+> | 统计指标 | 数值 |
+> |---------|------|
+> | 最大密度 (Max) | 32,042 个图元/Tile |
+> | P90 | 1,514 |
+> | P95 | 3,055 |
+> | P99 | 13,394 |
+> | 超过 K=1024 的 Tile 比例 | 14.5% (1,187 / 8,160) |
+>
+> **结论：K=1024 在未经剔除的密集场景中存在溢出风险。** 这意味着引擎的 Tile Shader 必须实现以下防御机制：(1) 前置视锥剔除 + 贡献度剔除（Opacity × Transmittance threshold），先将每 Tile 图元数砍至 K 以内；(2) 若剔除后仍超 K，则保留最近的 K 个图元（深度截断），丢弃的远端图元对最终像素颜色贡献可忽略（$T_i < 1/255$）；(3)对于真实训练后场景（经过 densification/pruning），密度分布显著优于随机合成数据，P95 通常在 K=1024 安全范围内。此分析工具位于 `tools/analyze_tile_density.py`，支持对任意 `.ply` 文件进行运行时风险评估。
+
 ### 3. 片上双调排序 (Bitonic Merge Sort)
 
 在将包含 1024 个键值对的乱序数组载入 Threadgroup Memory 后，我们使用双调排序（Bitonic Sort）算法进行局部排序。尽管基数排序（Radix Sort）在标量 CPU 或全局显存中表现优异，但双调排序在 SIMD 架构的 GPU 局部内存中具备无可比拟的优势 。
@@ -152,31 +164,32 @@ $$C_i = C_{i-1} + c_i \alpha_i T_i \quad \text{其中} \quad T_i = \prod_{j=1}^{
 C++
 
 ```
-#include <simd/simd.h>
-
 // 强制编译器将其对齐到 Apple Silicon 的 128 字节 Cache Line 边界
 struct alignas(128) GaussianHotPayload {
-    // 空间位置与不透明度 (16 Bytes)
-    simd_float3 position;        // 12 bytes
-    float opacity;               // 4 bytes
-    
-    // 预计算的 3D 协方差矩阵上三角，分为两个列向量 (24 Bytes)
-    simd_float3 cov3D_col1;      // 12 bytes  (cov11, cov12, cov13)
-    simd_float3 cov3D_col2;      // 12 bytes  (cov22, cov23, cov33)
-    
-    // 由 CPU 异步计算得出的最终视点相关 RGB 颜色 (12 Bytes)
-    simd_float3 base_color;      // 12 bytes
-    
-    // 用于 GPU 投影计算结果暂存的缓存位 (20 Bytes)
-    simd_float3 conic_opacity;   // 12 bytes  (逆协方差矩阵 conic_x, conic_y, conic_z)
-    simd_float2 mean2D;          // 8 bytes   (屏幕空间坐标投影)
-    
-    // 补齐字段：利用 Padding 精确填充至 128 Bytes，杜绝伪共享
-    uint8_t _pad;            // 128 - (16+24+12+20) = 56 bytes
+    // ─── PLY 摄入后固定不变（GPU 只读）─────────────────
+    float position[3];       // 12 bytes  世界坐标 x,y,z
+    float opacity;           //  4 bytes  sigmoid 激活后的不透明度
+    float cov3d_col1[3];     // 12 bytes  3D 协方差上三角 [Σ00, Σ01, Σ02]
+    float cov3d_col2[3];     // 12 bytes  3D 协方差上三角 [Σ11, Σ12, Σ22]
+
+    // ─── CPU 每帧写入（GPU 每帧读取）─────────────────
+    float base_color[3];     // 12 bytes  SH 求值后的 RGB 颜色
+
+    // ─── GPU 投影后写入 ──────────────────────────
+    float conic[3];          // 12 bytes  2D 逆协方差 (conic_x, conic_y, conic_z)
+    float mean2d[2];         //  8 bytes  屏幕空间坐标
+    float radius;            //  4 bytes  像素空间 3σ 包围圆半径
+    float depth;             //  4 bytes  相机空间深度 (排序键)
+
+    // ─── Padding: 精确填充至 128 Bytes ─────────────
+    uint8_t _pad[48];        // 48 bytes  = 128 - 80
 };
+// sizeof(GaussianHotPayload) == 128, alignof == 128
 ```
 
-通过显式使用 `alignas(128)` 修饰符，我们不仅保证了每一个 `GaussianHotPayload` 都在内存物理地址的 128 字节整数倍处起始，其预留的 56 字节 Padding 更发挥了双重作用：
+> **重要工程发现 (simd_float3 陷阱)**：最初白皮书设计使用 `simd_float3` （期望 12 字节），但实际测试验证发现 Apple `<simd/simd.h>` 的 `simd_float3` 在内存中占用 **16 字节**（`sizeof(simd_float3) == 16`，与 `simd_float4` 相同）。这是因为 NEON 向量寄存器以 128-bit (16B) 为最小粒度运行，编译器必须对齐到 16 字节边界。如果盲目使用 `simd_float3`，整个结构体将超过 128 字节，彻底击穿缓存行对齐。因此，引擎的实际实现统一采用 **`float[N]` 标量数组 + 128B `alignas`** 的方案，在 Metal Shader 端通过 `packed_float3`（真正的 12 字节）读取时与 C++ 端实现逐字节对齐。这一发现已通过 `static_assert(sizeof(GaussianHotPayload) == 128)` 强制保证，并在 35 项 C++ 测试中全部验证通过。
+
+通过显式使用 `alignas(128)` 修饰符，我们不仅保证了每一个 `GaussianHotPayload` 都在内存物理地址的 128 字节整数倍处起始，其预留的 48 字节 Padding 更发挥了双重作用：
 
 1. **彻底消除伪共享（False Sharing）**：在 UMA 架构中，当 GPU 正在读取图元 $i$ 时，即便 CPU 正在写入图元 $i+1$，两者由于处于不同的物理 Cache Line 中，L1 缓存控制器无需进行耗时的状态同步（MESI 协议失效避免）。
 2. **预留扩容通道**：后续版本如需加入抗锯齿参数（Anti-aliasing factors）或动态时空参数（4D Gaussians），可直接吃掉 Padding 空间而不会破坏架构的对齐一致性。

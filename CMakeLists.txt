@@ -38,6 +38,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(mslgs_engine STATIC
     engine/src/platform.cpp
+    engine/src/ply_reader.cpp
 )
 
 target_include_directories(mslgs_engine PUBLIC

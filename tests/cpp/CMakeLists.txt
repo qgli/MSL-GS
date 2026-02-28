@@ -15,3 +15,17 @@ add_test(NAME alignment_verification COMMAND test_alignment)
 add_executable(test_platform test_platform.cpp)
 target_link_libraries(test_platform PRIVATE mslgs_engine)
 add_test(NAME platform_detection COMMAND test_platform)
+
+# ---------------------------------------------------------------------------
+# test_covariance — 协方差矩阵数学验证
+# ---------------------------------------------------------------------------
+add_executable(test_covariance test_covariance.cpp)
+target_link_libraries(test_covariance PRIVATE mslgs_engine)
+add_test(NAME covariance_math COMMAND test_covariance)
+
+# ---------------------------------------------------------------------------
+# test_ply_reader — PLY mmap 摄入器端到端验证
+# ---------------------------------------------------------------------------
+add_executable(test_ply_reader test_ply_reader.cpp)
+target_link_libraries(test_ply_reader PRIVATE mslgs_engine)
+add_test(NAME ply_reader_e2e COMMAND test_ply_reader)
