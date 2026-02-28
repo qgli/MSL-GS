@@ -79,3 +79,27 @@ endif()
 # ---------------------------------------------------------------------------
 enable_testing()
 add_subdirectory(tests/cpp)
+
+# ---------------------------------------------------------------------------
+# 实时交互视窗 (Step 7.1)
+# ---------------------------------------------------------------------------
+if(APPLE)
+    add_executable(mslgs_viewer
+        app/viewer/main.mm
+    )
+    set_source_files_properties(app/viewer/main.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
+    )
+    target_include_directories(mslgs_viewer PRIVATE engine/include)
+    target_link_libraries(mslgs_viewer PRIVATE
+        mslgs_engine
+        "-framework AppKit"
+        "-framework Metal"
+        "-framework MetalKit"
+        "-framework QuartzCore"
+    )
+    # Shader 目录宏 — 供 viewer 定位 .metal 文件
+    target_compile_definitions(mslgs_viewer PRIVATE
+        MSLGS_VIEWER_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+    )
+endif()

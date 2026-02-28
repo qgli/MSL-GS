@@ -762,6 +762,17 @@ void renderer_async_flush() {
 }
 
 // ============================================================================
+// Slot Texture 访问器 (供 MTKView blit 使用)
+// ============================================================================
+
+void* renderer_async_get_slot_texture(uint32_t slot_index) {
+    InternalRenderer& r = get_renderer();
+    if (slot_index >= NUM_RENDER_SLOTS) return nullptr;
+    id<MTLTexture> tex = r.slot_textures[slot_index];
+    return tex ? (__bridge void*)tex : nullptr;
+}
+
+// ============================================================================
 // 释放异步管线资源
 // ============================================================================
 

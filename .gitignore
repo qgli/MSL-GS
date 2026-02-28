@@ -43,3 +43,4 @@ tmp/
 assets/*.ply
 assets/*.bin
 *.ckpt
+assets/cat/

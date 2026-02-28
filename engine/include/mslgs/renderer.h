@@ -234,6 +234,16 @@ int renderer_async_read_pixels(
     std::vector<uint8_t>& rgba_out);
 
 /**
+ * @brief 获取 Slot 的 Render Target Texture (opaque → id<MTLTexture>)
+ *
+ * 供 MTKView 直接 blit 到 drawable, 避免 CPU readback。
+ * 调用前应确保 slot 的 GPU 工作已完成 (wait_slot)。
+ *
+ * @return void* (id<MTLTexture>), 若 slot 未初始化则为 nullptr
+ */
+void* renderer_async_get_slot_texture(uint32_t slot_index);
+
+/**
  * @brief 等待所有未完成的 GPU 工作
  */
 void renderer_async_flush();

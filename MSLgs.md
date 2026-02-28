@@ -744,3 +744,101 @@ for camera_pose in camera_trajectories:
 《Apple Silicon Native 3DGS 引擎架构》彻底跳出了基于 NVIDIA IMR 架构思维的历史包袱，重构了一套完全遵循苹果硬件第一性原理的系统。
 
 通过 **(1)** 拥抱 UMA 统一内存，利用 `MTLSharedEvent` 打造跨处理器无锁 Zero-Copy 2.0 数据流水线，打破 CPU/GPU 壁垒；**(2)** 利用 TBDR 架构与片上双调微排序（Bitonic Sort），将灾难性的全局显存操作收敛于 32KB 的极速线程组内存，并用 Imageblocks 寄存器完成零消耗混合；**(3)** 以极其严苛的 128 字节缓存行（Cache Line）对齐切割图元数据结构，消除多核伪共享；**(4)** 通过 Accelerate 框架动用 CPU 的 NEON 向量单元代劳沉重的球谐矩阵运算，最终构建了一个具备数学级严谨性、兼容主流格式、且拥有恐怖运行效能的新一代可微渲染底座。这不仅是对 3DGS 的渲染加速，更是对 Apple Silicon 高级算力特性的终极释放。
+
+------
+
+## Step 7.1 — 纯血 Native 实时交互前端
+
+### 7.1.1 设计目标
+
+在 Steps 1–6 中，MSL-GS 引擎以「无头」（headless）管线形式完成了全链路验证。Step 7.1 的目标是将引擎以零第三方依赖的方式桥接到实时可视化：
+
+- **纯 Cocoa 窗口管理**：直接调用 `NSApplication` / `NSWindow` / `MTKView`，不引入 ImGui、SDL 或任何中间层。
+- **Arcball 轨道相机**：纯 C++ 实现，支持鼠标拖拽（左键旋转、右键平移、滚轮缩放）与键盘 WASD+QE 漫游。
+- **PLY 实时加载 + 随机回退**：命令行传入 `.ply` 即从文件读取高斯场景；不传参则生成 1M 随机彩色高斯球作为压力测试。
+
+### 7.1.2 架构层次
+
+```
+┌───────────────────────────────────────────────────────────┐
+│  NSApplication → NSWindow (1280×720)                       │
+│    └─ ViewerMTKView : MTKView                              │
+│         ├─ keyDown / keyUp → CameraController.keys[]       │
+│         ├─ mouseDragged → CameraController.on_mouse_drag() │
+│         └─ scrollWheel → CameraController.on_scroll()      │
+├───────────────────────────────────────────────────────────┤
+│  ViewerDelegate : MTKViewDelegate                          │
+│    drawInMTKView:                                          │
+│      1. camera → frustum_cull (CPU + NEON + GCD)           │
+│      2. eval_sh_colors (CPU NEON)                          │
+│      3. sync_base_color → hot_buffer                       │
+│      4. gpu_project_gaussians (Metal Compute)              │
+│      5. cpu_prefix_sum_exclusive                           │
+│      6. renderer_async_submit (bin+sort+raster, Compute)   │
+│      7. renderer_async_wait_slot → get_slot_texture        │
+│      8. blit_fragment shader → drawable.texture            │
+│      9. presentDrawable + commit                           │
+├───────────────────────────────────────────────────────────┤
+│  shaders/blit.metal                                        │
+│    vertex: fullscreen triangle from vertex_id              │
+│    fragment: nearest sample RGBA8 → BGRA8 drawable         │
+└───────────────────────────────────────────────────────────┘
+```
+
+### 7.1.3 相机约定：正 z 前方（Positive-Z Forward）
+
+引擎全链路（`frustum_cull` 的深度测试 `cz ∈ [near, far]`、`projection.metal` 的 `p_cam.z > CLIP_NEAR` 判定）统一采用**正 z 前方约定**：
+
+| 矩阵 | 约定 |
+|---|---|
+| View (row-major) | 第 3 行 = forward 方向（**不取反**），z\_cam > 0 为可见 |
+| Projection (row-major) | `P[14] = +1.0`（w\_clip = +z\_cam），z\_ndc ∈ [-1, 1] |
+
+此约定与 `test_cpu_pipeline` 测试中使用的矩阵构造完全一致，确保了 frustum cull 的 `cz < near` 深度裁剪可正确通过。
+
+### 7.1.4 Blit 管线
+
+渲染结果驻留在 `slot_texture`（RGBA8Unorm，1280×720）上。由于 `MTKView` 的 drawable 为 BGRA8Unorm 格式，需通过一个极简的全屏三角形 Blit Pass 采样拷贝：
+
+```metal
+vertex BlitOut blit_vertex(uint vid [[vertex_id]]) {
+    float2 pos = float2((vid == 1) ? 3.0 : -1.0,
+                        (vid == 2) ? 3.0 : -1.0);
+    float2 uv  = (pos + 1.0) * 0.5;
+    uv.y = 1.0 - uv.y;  // Y-flip
+    return { float4(pos, 0.0, 1.0), uv };
+}
+```
+
+Metal 在 fragment shader 输出 `float4` 时自动处理 RGBA→BGRA 通道重映射，无需手动 swizzle。
+
+### 7.1.5 PLY 加载与场景自动适配
+
+当提供 PLY 文件路径时，Viewer 通过 `ply_reader` 读取 3DGS PLY（支持 minGS / 标准格式），并依据场景包围盒自动推导相机参数：
+
+```cpp
+// 场景包围盒对角线
+float diag = sqrt(dx*dx + dy*dy + dz*dz);
+camera.target   = bbox_center;
+camera.distance = 0.8 * diag;
+camera.near_clip = diag * 0.001;
+camera.far_clip  = diag * 4.0;
+```
+
+### 7.1.6 实测结果
+
+| 指标 | 数值 |
+|---|---|
+| PLY 场景 | `cat/gaussian_model_1771317018.ply` (165,751 高斯) |
+| 渲染分辨率 | 1280 × 720 |
+| 窗口框架 | NSWindow + MTKView, 60 FPS 目标 |
+| 依赖项 | 0 (纯 AppKit + MetalKit + QuartzCore) |
+| CTest 回归 | **10/10 PASS** (6.93 s) |
+
+### 7.1.7 新增文件清单
+
+| 文件 | 功能 |
+|---|---|
+| `engine/include/mslgs/camera_controller.h` | 纯 C++ Arcball 轨道相机控制器 |
+| `shaders/blit.metal` | 全屏三角形 Blit shader |
+| `app/viewer/main.mm` | macOS 原生实时 Viewer (AppKit + MetalKit) |
