@@ -44,6 +44,7 @@ add_library(mslgs_engine STATIC
     engine/src/metal_context.mm
     engine/src/gpu_projection.mm
     engine/src/gpu_sorter.mm
+    engine/src/renderer.mm
 )
 
 # Objective-C++ 编译选项（仅 .mm 文件自动启用 ARC）
@@ -54,6 +55,9 @@ set_source_files_properties(engine/src/gpu_projection.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
 )
 set_source_files_properties(engine/src/gpu_sorter.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+)
+set_source_files_properties(engine/src/renderer.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
 )
 

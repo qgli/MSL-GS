@@ -488,6 +488,115 @@ Step 5 新增 `test_gpu_sorter.cpp` 包含 7 个测试套件:
 
 ------
 
+## 五 ¾、 同步光栅化与端到端视觉验证 — 首屏亮起 (Step 6.1)
+
+> 管线的最终一环——将排好序的高斯"画"到屏幕上。
+
+### 1. 架构选择: 全屏三角形 + Fragment Shader
+
+传统的 CUDA 3DGS 采用 Compute Shader 逐像素写入 Framebuffer。但在 Apple TBDR 架构上，
+**Fragment Shader** 天然运行于 Tile Memory 上，具有：
+
+- **零带宽 Tile Load/Store**: 片段着色器写入的 RGBA 值直接驻留在 32KB 片上 Tile Memory
+- **自动光栅化硬件**: 省去手动管理像素坐标到线程映射的复杂性
+- **RenderPipelineState**: 顶点 + 片段函数的组合，Metal 硬件级优化
+
+**全屏三角形** (Fullscreen Triangle) 是业界最小的四边形绘制方法：仅 3 个顶点、1 个三角形，
+通过 `vertex_id` 直接生成超出 NDC 裁剪域的坐标：
+
+```
+vid 0: (-1, -1)   vid 1: (3, -1)   vid 2: (-1, 3)
+```
+
+Metal 光栅化硬件自动裁剪到视口范围，为每个像素精确生成一次片段调用。
+
+### 2. Fragment Shader 体积渲染
+
+片段着色器执行标准 Front-to-Back Alpha 混合：
+
+$$C_i = C_{i-1} + \alpha_i \cdot T_{i-1} \cdot c_i, \quad T_i = T_{i-1} \cdot (1 - \alpha_i)$$
+
+其中 $\alpha_i = \min(0.99, \sigma_i \cdot \exp(\text{Power}))$, Power 由 2D 逆协方差矩阵 (conic) 计算:
+
+$$\text{Power} = -\frac{1}{2} \left( \Sigma^{-1}_{11} \cdot dx^2 + \Sigma^{-1}_{22} \cdot dy^2 + 2\Sigma^{-1}_{12} \cdot dx \cdot dy \right)$$
+
+**Early Out**: 当 $T < 1/255$ 时终止循环，剩余透射率混入背景色。
+
+### 3. 同步渲染器 (Synchronous Renderer)
+
+Step 6.1 采用 **单缓冲同步** 模式（Single-Buffer Synchronous），不引入 `MTLSharedEvent`
+异步双缓冲。渲染一帧的流程:
+
+```
+renderer_init()                          ─ 编译 rasterize.metal → RenderPipelineState
+renderer_sync_base_color()               ─ 非零拷贝 Buffer 的 base_color CPU→GPU 同步
+renderer_render_frame()                  ─ 创建 RenderTarget Texture → 设置 Fragment Buffer
+                                           → drawPrimitives(triangle, 3 vertices)
+                                           → waitUntilCompleted
+renderer_read_pixels()                   ─ getBytes 从 Shared Texture 直接回读 RGBA8
+```
+
+Fragment 着色器绑定 5 个 Buffer:
+1. `payloads` — HotPayload 数组 (stride=128)
+2. `tile_offsets` — 独占前缀和
+3. `tile_counts` — 原始 Tile 计数 (shader 内 K 截断)
+4. `kv_buffer` — 排好序的 TileSortEntry
+5. `RasterizeParams` — constant buffer (32 bytes)
+
+### 4. 内存同步策略
+
+对非零拷贝 (non-zero-copy) Buffer，存在一个微妙的同步问题：
+
+| 阶段 | CPU 数组 | Metal Buffer | 动作 |
+|------|----------|-------------|------|
+| PLY 摄入 | position/opacity/cov3d ✓ | — | |
+| metal_bind | — | 全量复制 ✓ | newBufferWithBytes |
+| SH 预计算 | base_color 更新 ✓ | base_color 陈旧 ✗ | CPU 写 |
+| GPU 投影 | conic/mean2d 陈旧 | conic/mean2d 更新 ✓ | GPU 写 + writeback |
+| **sync_base_color** | — | base_color 更新 ✓ | **memcpy 12B × N** |
+
+`renderer_sync_base_color()` 精准复制每个存活高斯的 12 字节 (offset 40-51)。
+零拷贝模式下此调用为空操作。
+
+### 5. E2E 首屏渲染测试
+
+构造 5 个彩色高斯测试场景 (512×512, 60° FOV):
+
+| 名称 | 位置 (x,y,z) | Scale | 颜色 | 投影 mean2d | 半径 |
+|------|-------------|-------|------|------------|------|
+| 黄色 | (0, 0, 2) | 0.08 | (1,1,0) | (256, 256) | 54px |
+| 红色 | (-0.4, -0.1, 3) | 0.06 | (1,0.2,0.1) | (197, 241) | 27px |
+| 绿色 | (0.3, 0.15, 4) | 0.06 | (0.1,0.9,0.2) | (289, 273) | 21px |
+| 蓝色 | (0, -0.35, 5) | 0.05 | (0.1,0.2,1) | (256, 225) | 14px |
+| 品红 | (0.15, 0.4, 6) | 0.05 | (0.9,0.1,0.9) | (267, 286) | 12px |
+
+**渲染结果验证:**
+- 中心像素 (256,256): R=219, G=219, B=3 — 黄色高斯正确覆盖 ✓
+- 红色区域 (197,241): R=231, G=47, B=25 — 位置精确匹配 ✓
+- 非背景像素: 11189 / 262144 (4.3%) — 5 个高斯合理覆盖 ✓
+- PPM P6 图像输出: `output/e2e_render.ppm` ✓
+
+**性能数据:**
+- GPU 光栅化: 3.79 ms (512×512, 5 高斯, 106 tile 交叉)
+- 像素回读: 1.20 ms
+
+### 6. 测试矩阵
+
+Step 6.1 新增 `test_e2e_render.cpp`, 6 个测试套件:
+
+| 套件 | 内容 | 断言数 |
+|------|------|--------|
+| 1. 管线初始化 | Metal + Projection + Sorter + Renderer | 4 |
+| 2. 场景构建 | 5 高斯 + Metal Buffer 绑定 | 2 |
+| 3. GPU 投影 | 投影成功 + 深度验证 | 3 |
+| 4. GPU 排序 | 排序成功 + 交叉数验证 | 2 |
+| 5. 光栅化 + 回读 | 渲染成功 + 像素大小验证 | 4 |
+| 6. 视觉断言 | 非背景、中心 R/G 通道、PPM 输出 | 4 |
+
+**累计: 4178 断言全 PASS**, CTest 9/9 PASS (6.49秒)
+
+------
+
 ## 六、 兼容性与接口設計 (Compatibility & Interface Design)
 
 一个顶级的渲染引擎不仅需要底层的性能爆发，还需要优雅的上层应用接口。原生架构保证了向下兼容标准 3DGS 导出的点云模型，并提供类似现代 Python 机器学习框架的流畅调用体验。

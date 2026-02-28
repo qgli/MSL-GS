@@ -63,3 +63,13 @@ target_compile_definitions(test_gpu_sorter PRIVATE
     MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
 )
 add_test(NAME gpu_sorter_e2e COMMAND test_gpu_sorter)
+
+# ---------------------------------------------------------------------------
+# test_e2e_render — 同步光栅化 E2E 首屏渲染测试
+# ---------------------------------------------------------------------------
+add_executable(test_e2e_render test_e2e_render.cpp)
+target_link_libraries(test_e2e_render PRIVATE mslgs_engine)
+target_compile_definitions(test_e2e_render PRIVATE
+    MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+)
+add_test(NAME e2e_render COMMAND test_e2e_render)
