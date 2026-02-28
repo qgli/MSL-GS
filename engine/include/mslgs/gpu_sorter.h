@@ -125,6 +125,22 @@ int gpu_sort_tiles(
  */
 void gpu_sorter_shutdown();
 
+// ============================================================================
+// Pipeline State 访问器 (供异步管线合并 CommandBuffer 使用)
+// ============================================================================
+
+/**
+ * @brief 获取 binning compute PSO (opaque → id<MTLComputePipelineState>)
+ * @return nullptr if not initialized
+ */
+void* gpu_sorter_get_binning_pso();
+
+/**
+ * @brief 获取 bitonic sort compute PSO
+ * @return nullptr if not initialized
+ */
+void* gpu_sorter_get_sort_pso();
+
 }  // namespace mslgs
 
 #endif  // MSLGS_GPU_SORTER_H

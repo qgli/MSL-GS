@@ -73,3 +73,13 @@ target_compile_definitions(test_e2e_render PRIVATE
     MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
 )
 add_test(NAME e2e_render COMMAND test_e2e_render)
+
+# ---------------------------------------------------------------------------
+# test_async_benchmark — 1M 高斯异步双缓冲性能压测
+# ---------------------------------------------------------------------------
+add_executable(test_async_benchmark test_async_benchmark.cpp)
+target_link_libraries(test_async_benchmark PRIVATE mslgs_engine)
+target_compile_definitions(test_async_benchmark PRIVATE
+    MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+)
+add_test(NAME async_benchmark COMMAND test_async_benchmark)

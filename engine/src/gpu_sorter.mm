@@ -367,4 +367,20 @@ void gpu_sorter_shutdown() {
     s.error.clear();
 }
 
+// ============================================================================
+// Pipeline State 访问器 (Step 6.2)
+// ============================================================================
+
+void* gpu_sorter_get_binning_pso() {
+    InternalGPUSorter& s = get_sorter();
+    if (!s.initialized) return nullptr;
+    return (__bridge void*)s.binning_pipeline;
+}
+
+void* gpu_sorter_get_sort_pso() {
+    InternalGPUSorter& s = get_sorter();
+    if (!s.initialized) return nullptr;
+    return (__bridge void*)s.sort_pipeline;
+}
+
 }  // namespace mslgs

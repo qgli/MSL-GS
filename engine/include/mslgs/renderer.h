@@ -145,6 +145,106 @@ int renderer_read_pixels(
  */
 void renderer_shutdown();
 
+// ============================================================================
+// 异步双缓冲管线 API (Step 6.2 — Zero-Copy 2.0)
+// ============================================================================
+//
+// 双缓冲策略: Slot[0] 和 Slot[1] 交替使用。
+// 每帧 frame_index % 2 决定当前 Slot。
+//
+// 时序同步:
+//   CPU Wait: 在写 Slot[i] 前, 等待 GPU 彻底完成上一轮对 Slot[i] 的读取。
+//   GPU Signal: 在最终 CommandBuffer 编码 encodeSignalEvent, 释放 Slot。
+//
+// 管线编排: binning + bitonic_sort + rasterize 合并为单个 CommandBuffer,
+// 提交后 CPU 不阻塞 (commit 无 waitUntilCompleted)。
+
+static constexpr uint32_t NUM_RENDER_SLOTS = 2;
+
+struct AsyncRenderStats {
+    double   wait_fence_ms;       ///< CPU 等待 Slot 可用耗时 (ms)
+    double   submit_ms;           ///< 命令编码 + 提交耗时 (ms)
+    bool     success;
+    std::string error_message;
+};
+
+/**
+ * @brief 初始化异步双缓冲管线
+ *
+ * 编译 rasterize.metal, 创建 MTLSharedEvent + 双缓冲 RenderTarget。
+ * 内部调用 renderer_init()。
+ * 需要 gpu_sorter_init() 已完成 (获取 binning/sort PSO)。
+ *
+ * @param shader_dir  shaders/ 目录路径
+ * @return 0 成功, <0 失败
+ */
+int renderer_async_init(const char* shader_dir);
+
+/**
+ * @brief 等待指定 Slot 的 GPU 读取完成
+ *
+ * 在 CPU 开始写 Slot[i] 的 HotPayload 前调用。
+ * 通过 MTLSharedEvent + dispatch_semaphore 阻塞等待。
+ * 首次使用的 Slot 立即返回 (无需等待)。
+ *
+ * @param slot_index  0 或 1
+ */
+void renderer_async_wait_slot(uint32_t slot_index);
+
+/**
+ * @brief 异步提交 排序 + 光栅化 (三合一 CommandBuffer)
+ *
+ * 将 binning、bitonic sort、fullscreen rasterize 编码入
+ * 同一个 MTLCommandBuffer, 提交后立即返回 (不阻塞 CPU)。
+ * GPU 完成后通过 encodeSignalEvent 释放 Slot。
+ *
+ * @param hot_buffer           HotPayload Metal Buffer (投影已完成)
+ * @param active_indices       存活高斯索引数组
+ * @param num_active           存活高斯数
+ * @param proj_params          投影参数 (binning 需要)
+ * @param tile_counts          原始 tile 计数 (投影输出)
+ * @param tile_offsets         独占前缀和 (CPU 计算)
+ * @param total_intersections  KV 总数
+ * @param kv_buffer            预分配的 KV Buffer
+ * @param config               渲染配置
+ * @param slot_index           0 或 1
+ * @param stats                输出统计
+ * @return 0 成功, <0 失败
+ */
+int renderer_async_submit(
+    MetalBuffer&                 hot_buffer,
+    const uint32_t*              active_indices,
+    uint32_t                     num_active,
+    const ProjectionParamsCPU&   proj_params,
+    const std::vector<uint32_t>& tile_counts,
+    const std::vector<uint32_t>& tile_offsets,
+    uint32_t                     total_intersections,
+    MetalBuffer&                 kv_buffer,
+    const RendererConfig&        config,
+    uint32_t                     slot_index,
+    AsyncRenderStats&            stats);
+
+/**
+ * @brief 等待 Slot 完成并读回像素
+ */
+int renderer_async_read_pixels(
+    uint32_t              slot_index,
+    uint32_t              width,
+    uint32_t              height,
+    std::vector<uint8_t>& rgba_out);
+
+/**
+ * @brief 等待所有未完成的 GPU 工作
+ */
+void renderer_async_flush();
+
+/**
+ * @brief 释放异步管线资源
+ *
+ * 内部调用 renderer_shutdown()。
+ */
+void renderer_async_shutdown();
+
 }  // namespace mslgs
 
 #endif  // MSLGS_RENDERER_H

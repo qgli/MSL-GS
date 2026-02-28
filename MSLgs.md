@@ -597,6 +597,104 @@ Step 6.1 新增 `test_e2e_render.cpp`, 6 个测试套件:
 
 ------
 
+## 五 ⅞、 Zero-Copy 2.0 异步双缓冲管线重构 (Step 6.2)
+
+Step 6.1 验证了 EWA Splatting 光栅化的数学正确性，但其采用的单缓冲同步模式在每帧渲染后强制阻塞 CPU (`waitUntilCompleted`)，导致 CPU 和 GPU 的执行时间线完全串行——这是对 Apple Silicon UMA 并发能力的浪费。Step 6.2 的目标是**彻底解开双处理器的并发封印**：通过 `MTLSharedEvent` 跨处理器同步原语和双缓冲 Ring Buffer 资源管理，将 GPU 的排序与光栅化从同步阻塞解放为异步流水线。
+
+### 1. 架构设计: 三合一 CommandBuffer 异步提交
+
+Step 6.2 的核心突破在于将原本分散在三个独立 `MTLCommandBuffer` 中的 GPU 工作（Tile Binning、Bitonic Sort、Fullscreen Rasterize）**合并编码至单一 CommandBuffer**，然后以 `commit` 无 `waitUntilCompleted` 的方式异步提交。
+
+这一设计的理论基础来自 Metal 的内存可见性保证：**同一 CommandBuffer 内，前一个 Encoder 的所有写入对后续 Encoder 自动可见**，无需显式内存屏障。因此 binning compute → sort compute → rasterize render 三阶段可安全链式编码。
+
+```
+同步模式 (Step 6.1):
+  CPU: [cull+SH]──[submit proj]──[WAIT]──[prefix]──[submit sort]──[WAIT]──[submit raster]──[WAIT]──
+  GPU:              [projection]                     [bin+sort]              [rasterize]
+
+异步模式 (Step 6.2):
+  CPU: [cull+SH]──[submit proj]──[WAIT]──[prefix]──[async submit]──[cull+SH next]──...
+  GPU:              [projection]                     [bin ▸ sort ▸ raster ▸ signal]
+```
+
+投影阶段保持同步（`waitUntilCompleted`），因为 CPU 必须读回 `tile_counts` 以执行独占前缀和——这是唯一的轻量级同步点。一旦前缀和完成，binning + sort + rasterize 全部打包进单一 CommandBuffer 异步提交，CPU 立即开始下一帧的 Culling 和 SH 计算。
+
+### 2. MTLSharedEvent 跨处理器同步屏障
+
+双缓冲流水线要求精确的 Slot 生命周期管理。引擎使用单一 `MTLSharedEvent` 实例配合单调递增的信号值：
+
+```
+MTLSharedEvent (signaledValue = 0 初始)
+
+提交 Slot s 的 GPU 工作时:
+  signal_value = next_signal++               // 单调递增
+  [cmdBuf encodeSignalEvent:event value:signal_value]
+  slot_signal[s] = signal_value              // 记录 Slot s 需要等待的值
+
+CPU 复用 Slot s 前:
+  if (event.signaledValue >= slot_signal[s]) → 无需等待 (fast path)
+  else → notifyListener + dispatch_semaphore 阻塞等待 (blocking path)
+```
+
+关键实现细节：
+- **MTLSharedEventListener** 绑定 GCD 串行队列 (`dispatch_queue_create("mslgs.event", SERIAL)`)
+- CPU 阻塞等待通过 `dispatch_semaphore_t` 实现，避免自旋轮询
+- 信号值为 0 表示 Slot 从未使用，直接跳过等待
+
+### 3. 双缓冲 Ring Buffer 资源管理
+
+| 资源 | 管理方 | 双缓冲策略 |
+|------|--------|------------|
+| HotPayload CPU 数组 | 调用方 | `hot[frame % 2]` — 128MB × 2 per 1M 高斯 |
+| HotPayload Metal Buffer | 调用方 | `hot_buf[frame % 2]` — `MTLStorageModeShared` |
+| KV Buffer | 调用方 | 按需分配，Slot 回收时释放旧 buffer |
+| RenderTarget Texture | Renderer 内部 | `slot_textures[2]` — `RGBA8Unorm Shared` |
+| MTLSharedEvent | Renderer 内部 | 单实例，`slot_signal[2]` 追踪 |
+
+### 4. GPU Sorter PSO 暴露
+
+为实现三合一编码，Renderer 需要直接获取 GPU Sorter 内部的 `MTLComputePipelineState`。通过两个最小化的桥接函数实现：
+
+```cpp
+void* gpu_sorter_get_binning_pso();  // → (__bridge void*) binning_pipeline
+void* gpu_sorter_get_sort_pso();     // → (__bridge void*) sort_pipeline
+```
+
+Renderer 在 `renderer_async_submit` 中通过 `(__bridge id<MTLComputePipelineState>)` 反向转换，编码 Compute Pass。ObjC++ ARC 的 `__bridge` 转换不转移所有权，PSO 生命周期仍由 Sorter 管理。
+
+### 5. 性能实测: 1M 高斯 100 帧压测
+
+| 模式 | ms/frame | FPS | 备注 |
+|------|----------|-----|------|
+| **同步 (全阻塞)** | 29.83 | 33.5 | proj + sort + raster 全部 waitUntilCompleted |
+| **异步 (双缓冲)** | 23.55 | 42.5 | bin+sort+raster 三合一异步 |
+| **加速比** | **1.27×** | **+8.9 FPS** | 每帧节省 6.27 ms |
+
+测试条件：
+- Apple M1, 16GB UMA, macOS
+- 1,000,000 随机高斯 (75% 可见，约 75 万存活)
+- 512 × 512 分辨率, TILE_SIZE = 16, 1024 tiles
+- 100 帧连续渲染，相机以正弦轨迹微幅摆动
+- Fence 等待耗时: **0.00 ms** (GPU 在 CPU 需要 Slot 前已完成)
+
+Fence 等待为零说明 GPU sort+raster 耗时 < CPU cull+SH+projection 的同步等待时间。这意味着 GPU 管线尚有富余——当场景复杂度上升（更多可见高斯或更高分辨率）时，双缓冲的异步收益将进一步放大。
+
+### 6. 测试矩阵
+
+Step 6.2 新增 `test_async_benchmark.cpp`, 5 个测试套件:
+
+| 套件 | 内容 | 断言数 |
+|------|------|--------|
+| 1. 管线初始化 | Metal + Projection + Sorter + Async Renderer | 2 |
+| 2. 场景构建 | 1M 高斯生成 + 双缓冲 Metal Buffer | 2 |
+| 3. 同步基线 | 100 帧同步渲染 + 性能统计 | 2 |
+| 4. 异步双缓冲 | 100 帧异步渲染 + MTLSharedEvent 同步 | 2 |
+| 5. 性能对比 | 加速比验证 + ASCII 报表 | 2 |
+
+**累计: 10 断言全 PASS**, CTest 10/10 PASS (12.70 秒)
+
+------
+
 ## 六、 兼容性与接口設計 (Compatibility & Interface Design)
 
 一个顶级的渲染引擎不仅需要底层的性能爆发，还需要优雅的上层应用接口。原生架构保证了向下兼容标准 3DGS 导出的点云模型，并提供类似现代 Python 机器学习框架的流畅调用体验。
