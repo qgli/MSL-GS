@@ -29,3 +29,17 @@ add_test(NAME covariance_math COMMAND test_covariance)
 add_executable(test_ply_reader test_ply_reader.cpp)
 target_link_libraries(test_ply_reader PRIVATE mslgs_engine)
 add_test(NAME ply_reader_e2e COMMAND test_ply_reader)
+
+# ---------------------------------------------------------------------------
+# test_metal_context — Metal UMA 共享内存桥接验证
+# ---------------------------------------------------------------------------
+add_executable(test_metal_context test_metal_context.cpp)
+target_link_libraries(test_metal_context PRIVATE mslgs_engine)
+add_test(NAME metal_context_uma COMMAND test_metal_context)
+
+# ---------------------------------------------------------------------------
+# test_cpu_pipeline — CPU 预处理管线 (Culling + SH) 端到端验证
+# ---------------------------------------------------------------------------
+add_executable(test_cpu_pipeline test_cpu_pipeline.cpp)
+target_link_libraries(test_cpu_pipeline PRIVATE mslgs_engine)
+add_test(NAME cpu_pipeline_e2e COMMAND test_cpu_pipeline)

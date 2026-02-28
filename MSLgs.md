@@ -198,6 +198,92 @@ struct alignas(128) GaussianHotPayload {
 
 ------
 
+## 四 ½、 UMA 显存桥接与 CPU 异构预处理 — 工程实证 (Step 3)
+
+本节记录了架构从理论走向工程落地的关键一步：Metal UMA 零拷贝内存桥接的建立，以及 CPU 侧视锥剔除与球谐函数颜色预计算的实测验证。所有数据均在 Apple M1 (16GB UMA, AppleClang 17.0.0) 上采集。
+
+### 1. Metal UMA 共享内存桥接 (`metal_context.mm`)
+
+引擎通过纯 C++ 头文件 `metal_context.h` 对外暴露接口，所有 Objective-C++ / Metal API 调用被严格封装于唯一的 `.mm` 文件中。核心设计：
+
+| 机制 | 实现细节 |
+|------|----------|
+| **设备初始化** | `MTLCreateSystemDefaultDevice()` 单例模式，C++11 static 保证线程安全 |
+| **零拷贝路径** | `newBufferWithBytesNoCopy` + `MTLResourceStorageModeShared`，要求地址和长度均为 `vm_page_size` (16384B) 的整数倍 |
+| **回退路径** | 当 `N*128` 非页对齐（$N \bmod 128 \neq 0$）时，自动降级为 `newBufferWithBytes` 拷贝模式 |
+| **ARC 桥接** | `__bridge_retained` 持有 `id<MTLBuffer>` 引用，`__bridge_transfer` 释放，避免循环引用 |
+
+> **工程实测（36/36 断言全通过）**：128 个高斯 (16384B = 1 页) 成功走零拷贝路径，`contents == 原始指针 (0xb330ec000)`；100K 个高斯 (12.2MB) 因 12800000 % 16384 ≠ 0 正确降级为拷贝路径。
+
+### 2. CPU 侧视锥剔除 — NEON 加速 (`culling.cpp`)
+
+三级剔除流水线：
+
+1. **Level 0 — 不透明度剔除**：$\alpha < 1/255$ 的图元直接丢弃
+2. **Level 1 — 深度剔除**：`mat4_transform_point` (NEON `vgetq_lane_f32` 标量提取) 变换到相机空间，检查 $z \in [\text{near}, \text{far}]$
+3. **Level 2 — 视锥平面测试**：Gribb/Hartmann 方法从 $VP$ 矩阵提取 6 个归一化平面，包围球半径 $r = 3\sigma \sqrt{\max(\Sigma_{00}, \Sigma_{11}, \Sigma_{22})}$
+
+**实测性能（Apple M1, Release -O2, 单线程）**：
+
+| 规模 | 剔除耗时 | 存活率 |
+|------|----------|--------|
+| 1K 高斯 | **0.007 ms** | 99.9% |
+| 100K 高斯 | **1.068 ms** | 100.0% |
+| 1M 高斯 | **8.648 ms** | 100.0% |
+
+> 1M 高斯的剔除仅需 8.6ms，远低于 16.67ms 的 60fps 帧预算，为后续 GPU 投影留下了充足的计算窗口。注：高存活率是因为合成数据（均匀分布在 $[-10,10]^3$）大部分落在视锥内；真实场景训练后的模型会产生更显著的剔除效果。
+
+### 3. CPU 侧球谐函数 (SH) 颜色预计算 — NEON FMA (`sh_eval.cpp`)
+
+Degree 3 SH 需要对每个高斯计算 16 个基底值 $Y_k$ 与 48 个系数的 3 通道点积。引擎使用 ARM NEON `vfmaq_f32` (Fused Multiply-Add) 实现 4-wide 向量化：
+
+```
+// 每个 RGB 通道: 收集 16 个系数，分 4 组 × 4 个执行 NEON FMA
+float32x4_t sum = vmovq_n_f32(0.0f);
+sum = vfmaq_f32(sum, vld1q_f32(&basis[0]),  vld1q_f32(&coeffs[0]));   // k=0..3
+sum = vfmaq_f32(sum, vld1q_f32(&basis[4]),  vld1q_f32(&coeffs[4]));   // k=4..7
+sum = vfmaq_f32(sum, vld1q_f32(&basis[8]),  vld1q_f32(&coeffs[8]));   // k=8..11
+sum = vfmaq_f32(sum, vld1q_f32(&basis[12]), vld1q_f32(&coeffs[12]));  // k=12..15
+// 水平归约: vpadd_f32 → color = result + 0.5, clamp [0, 1]
+```
+
+**SH 系数布局验证**：`f_rest[k]` 中 basis = $\lfloor k/3 \rfloor$, channel = $k \bmod 3$，即 `[B1_R, B1_G, B1_B, ..., B15_R, B15_G, B15_B]`。16 个 SH 基底常量（`SH_C0` 至 `SH_C3_6`）与 Metal-GS `sh_forward.metal` 逐值精确对齐。
+
+**DC 系数恢复策略**：PLY 摄入时 `f_dc` 已被转换为 `base_color = SH_C0 × f_dc + 0.5`，原始 DC 值丢失。引擎支持两种模式：(1) 外部传入 `f_dc[]` 数组；(2) 反推 $f_{dc} = (base\_color - 0.5) / SH_{C0}$。方案 (2) 避免了任何结构体变更。
+
+**实测性能（Apple M1, Release -O2, 单线程, Degree 3）**：
+
+| 规模 | SH 耗时 | 吞吐量 |
+|------|---------|--------|
+| 1K 高斯 (999 存活) | **0.019 ms** | 53.9 M gauss/s |
+| 100K 高斯 | **2.386 ms** | 41.9 M gauss/s |
+| 1M 高斯 | **31.076 ms** | 32.2 M gauss/s |
+
+> 1M 高斯 Degree 3 SH 预计算仅需 31ms，单线程吞吐 32.2M gaussians/s。后续引入 `dispatch_apply` 多线程并行后，预计可线性缩放至 4-8 倍。
+
+### 4. CPU 预处理管线端到端总结
+
+| 阶段 | 100K 耗时 | 1M 耗时 | 占 60fps 帧预算 |
+|------|-----------|---------|----------------|
+| 视锥剔除 | 1.068 ms | 8.648 ms | 51.9% |
+| SH D3 预计算 | 2.386 ms | 31.076 ms | — |
+| **管线总计** | **3.453 ms** | **39.724 ms** | 20.7% (100K) |
+
+100K 场景的 CPU 前端总耗时仅 **3.5ms**，占 60fps 预算的 20.7%。即使是 1M 级超大规模场景，通过多线程并行化仍可压入帧预算。
+
+### 5. 测试矩阵与 CTest 验证
+
+Step 3 新增 2 个测试目标，累计断言数达 **80 项 (36 + 44)**：
+
+| 测试目标 | 断言数 | 验证范围 |
+|----------|--------|----------|
+| `test_metal_context` | 36/36 | Metal 设备初始化、零拷贝/回退路径、ARC 生命周期、100K 数据完整性 |
+| `test_cpu_pipeline` | 44/44 | 视锥剔除正确性、不透明度剔除、SH 基底函数(15 basis)、DC-only/Degree 3 颜色、1K/100K/1M 性能基准 |
+
+全项目 CTest 结果：**6/6 PASS，0 失败，总耗时 0.27s**。
+
+------
+
 ## 五、 指令集异构协同与数学逻辑严谨性 (Instruction Set Heterogeneity)
 
 为了实现与现有开源系统（如标准的基于 CUDA 的 `diff-gaussian-rasterization` 或 `minGS`）像素级一致的渲染输出，新架构必须严格遵循原版 3DGS 的数学推导，不采用会导致精度崩塌的激进近似 。

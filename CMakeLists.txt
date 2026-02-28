@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.26)
 project(MSL-GS
     VERSION 0.1.0
     DESCRIPTION "Apple Silicon Native 3DGS 渲染引擎"
-    LANGUAGES CXX
+    LANGUAGES CXX OBJCXX
 )
 
 # ---------------------------------------------------------------------------
@@ -39,16 +39,26 @@ endif()
 add_library(mslgs_engine STATIC
     engine/src/platform.cpp
     engine/src/ply_reader.cpp
+    engine/src/culling.cpp
+    engine/src/sh_eval.cpp
+    engine/src/metal_context.mm
+)
+
+# Objective-C++ 编译选项（仅 .mm 文件自动启用 ARC）
+set_source_files_properties(engine/src/metal_context.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
 )
 
 target_include_directories(mslgs_engine PUBLIC
     engine/include
 )
 
-# macOS 框架链接（sysctl 等）
+# macOS 框架链接（Foundation + Metal + MetalKit）
 if(APPLE)
     target_link_libraries(mslgs_engine PUBLIC
         "-framework Foundation"
+        "-framework Metal"
+        "-framework MetalKit"
     )
 endif()
 
