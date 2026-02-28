@@ -1,0 +1,34 @@
+name: mslgs
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  # Python 核心
+  - python=3.11
+  - pip
+
+  # 构建工具链
+  - cmake>=3.26
+  - ninja
+  - pybind11>=2.12
+
+  # 科学计算基础
+  - numpy>=1.26
+  - scipy
+
+  # 测试框架
+  - pytest>=7.4
+  - pytest-benchmark
+
+  # 可视化与调试
+  - matplotlib
+  - pillow
+
+  # 开发工具
+  - black
+  - ruff
+
+  # pip 安装项（conda-forge 不提供的包）
+  - pip:
+    - plyfile>=1.0    # PLY 文件参考解析（用于对比验证）
+    - torch>=2.2       # PyTorch MPS 后端

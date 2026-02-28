@@ -1,0 +1,45 @@
+# 构建产物
+build/
+*.o
+*.a
+*.dylib
+*.so
+*.metallib
+*.air
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+*.egg
+
+# IDE
+.vscode/
+.idea/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+
+# 编辑器
+*.swp
+*.swo
+*~
+
+# 环境
+.env
+.conda/
+
+# 测试缓存
+.pytest_cache/
+.cache/
+
+# 临时文件
+tmp/
+*.tmp
+
+# 大型数据文件
+assets/*.ply
+assets/*.bin
+*.ckpt

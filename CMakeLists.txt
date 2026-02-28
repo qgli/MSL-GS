@@ -1,0 +1,58 @@
+# ===========================================================================
+# MSL-GS 顶层 CMake 构建脚本
+# ===========================================================================
+#
+# 构建方式：
+#   mkdir build && cd build
+#   cmake .. -DCMAKE_BUILD_TYPE=Release
+#   make -j$(sysctl -n hw.ncpu)
+#   ctest --output-on-failure
+#
+# ===========================================================================
+
+cmake_minimum_required(VERSION 3.26)
+project(MSL-GS
+    VERSION 0.1.0
+    DESCRIPTION "Apple Silicon Native 3DGS 渲染引擎"
+    LANGUAGES CXX
+)
+
+# ---------------------------------------------------------------------------
+# 全局编译选项
+# ---------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Apple Silicon 优化选项
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64" AND APPLE)
+    message(STATUS "[MSL-GS] 检测到 Apple Silicon (arm64)，启用原生优化")
+    add_compile_options(-mcpu=apple-m1 -O2)
+    # 128-byte 缓存行对齐（与 platform.h 中的 MSLGS_CACHE_LINE_SIZE 一致）
+    add_compile_definitions(MSLGS_CACHE_LINE_SIZE=128)
+endif()
+
+# ---------------------------------------------------------------------------
+# 引擎静态库
+# ---------------------------------------------------------------------------
+add_library(mslgs_engine STATIC
+    engine/src/platform.cpp
+)
+
+target_include_directories(mslgs_engine PUBLIC
+    engine/include
+)
+
+# macOS 框架链接（sysctl 等）
+if(APPLE)
+    target_link_libraries(mslgs_engine PUBLIC
+        "-framework Foundation"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# 测试配置
+# ---------------------------------------------------------------------------
+enable_testing()
+add_subdirectory(tests/cpp)
