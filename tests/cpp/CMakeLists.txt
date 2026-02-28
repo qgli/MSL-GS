@@ -53,3 +53,13 @@ target_compile_definitions(test_gpu_projection PRIVATE
     MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
 )
 add_test(NAME gpu_projection_e2e COMMAND test_gpu_projection)
+
+# ---------------------------------------------------------------------------
+# test_gpu_sorter — GPU 排序管线 (分发 + 双调排序) 端到端验证
+# ---------------------------------------------------------------------------
+add_executable(test_gpu_sorter test_gpu_sorter.cpp)
+target_link_libraries(test_gpu_sorter PRIVATE mslgs_engine)
+target_compile_definitions(test_gpu_sorter PRIVATE
+    MSLGS_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+)
+add_test(NAME gpu_sorter_e2e COMMAND test_gpu_sorter)

@@ -398,6 +398,96 @@ Full Pipeline:       32.756 ms   (~30.5 FPS equivalent)
 
 ------
 
+## 五 ½、 空间分发与 Threadgroup 片上双调排序 — 工程实证 (Step 5)
+
+本步骤实现了白皮书第三章理论所设计的 TBDR 片上排序管线，将 CPU 前缀和、GPU 空间分发、GPU 双调排序三个阶段串接为完整的 Tile 级排序流水线。
+
+### 1. CPU 独占前缀和 (Exclusive Prefix Sum)
+
+对 GPU 投影阶段产生的 `tile_counts[num_tiles]` 数组执行独占前缀和，生成 `tile_offsets` 数组，并以此计算全局 KV Buffer 大小。
+
+- **K=1024 硬截断**: 前缀和计算时将每 tile 的计数上限截断至 `MAX_GAUSSIANS_PER_TILE = 1024`，确保 Threadgroup 共享内存不溢出
+- **KV Buffer 分配**: `total_intersections × 8B`（TileSortEntry = {float depth, uint32_t index}，共64位）
+- **实测耗时**: 8160 tiles (1920×1080) 的前缀和仅需 **0.023 ms**
+
+### 2. GPU 空间分发 — `shaders/binning.metal`
+
+分发着色器 `tile_binning` 核心函数重新遍历所有存活高斯，从 HotPayload 的 GPU 写区读取 `mean2d`、`radius`、`depth`，将 `(depth, index)` 键值对散射到全局 KV Buffer 的正确位置。
+
+关键设计:
+- 读取 `tile_offsets[tile_id]` 获取 tile 级基地址
+- `atomic_fetch_add_explicit(&tile_write_counts[tile_id], 1, memory_order_relaxed)` 获取局部偏移
+- **K 截断保护**: `if (local_offset >= 1024) continue;` — 超出上限的高斯直接丢弃
+- 无分支 Tile 遍历: 与 `projection.metal` Step 10 相同的 tile 覆盖矩形计算
+
+### 3. GPU 片上双调排序 — `shaders/bitonic_sort.metal`
+
+排序着色器 `bitonic_sort_tiles` 实现了经典的 $O(n \log^2 n)$ 双调排序网络:
+
+- **Threadgroup 配置**: `dispatchThreadgroups(num_tiles, 1, 1)`, `threadsPerThreadgroup(1024, 1, 1)`
+- **片上共享内存**: `threadgroup float shared_depth[1024]` + `threadgroup uint shared_index[1024]` = 8KB (远小于 32KB 上限)
+- **哨兵填充**: 空位填充 `{FLT_MAX, 0xFFFFFFFF}`，自然沉底
+- **排序方向**: 深度升序 (前到后)，满足 3DGS Alpha 混合的前到后顺序要求
+- **同步**: 每个比较交换步后执行 `threadgroup_barrier(mem_flags::mem_threadgroup)`
+- **排序轮数**: $\log_2(1024) = 10$ 级, 共 $10 \times 11 / 2 = 55$ 次 barrier 同步
+
+### 4. C++ 调度封装 — `gpu_sorter.mm`
+
+ObjC++ 调度层 (`gpu_sorter.mm`) 封装三阶段流水线:
+
+1. CPU 前缀和 + K 截断统计 + KV Buffer 分配
+2. Metal CommandBuffer #1: 分发 `tile_binning` kernel
+3. Metal CommandBuffer #2: 分发 `bitonic_sort_tiles` kernel
+
+两个 GPU Pass 使用独立 CommandBuffer 序列化执行，确保分发写入对排序读取的可见性。
+
+### 5. 实测性能 (Apple M1, 1M 高斯, 1920×1080)
+
+| 阶段 | 耗时 |
+|---|---|
+| CPU 前缀和 (8160 tiles) | **0.023 ms** |
+| GPU 分发 (binning) | **13.981 ms** |
+| GPU 双调排序 (bitonic) | **14.479 ms** |
+| 排序管线总耗时 | **28.992 ms** |
+
+| 统计指标 | 值 |
+|---|---|
+| 总 KV 交叉数 (截断后) | 5,849,390 |
+| 最大 tile 密度 (截断前) | 6,278 |
+| 被 K 截断的 tile 数 | 1,786 |
+| 随机抽样排序正确率 | **100%** (100/100 tile) |
+
+### 6. 全管线性能总览 (1M 高斯, Apple M1)
+
+```
+CPU Culling (GCD):      7.226 ms   → 925,460 active / 1,000,000 total
+CPU SH D3 (GCD):       38.117 ms   → 925,460 active, D3
+GPU Projection:        29.920 ms   → 925,460 gaussians
+CPU Prefix Sum:         0.023 ms   → 8,160 tiles
+GPU Binning:           13.981 ms   → 5,849,390 KV pairs
+GPU Bitonic Sort:      14.479 ms   → 1024-wide threadgroup sort
+──────────────────────────────
+Full Pipeline:        119.521 ms   → 端到端排序正确
+```
+
+### 7. 测试基盘
+
+Step 5 新增 `test_gpu_sorter.cpp` 包含 7 个测试套件:
+
+| Suite | 内容 | 断言数 |
+|---|---|---|
+| 1. 前缀和 | 基本正确性、K 截断、全零、单元素 | 15 |
+| 2. 管线初始化 | binning + sort shader 编译 | 4 |
+| 3. 单 Tile 排序 | 5 个高斯, 深度升序验证 | 7+ |
+| 4. 多 Tile 分发 | 100 个高斯, 全 tile 有序验证 | 6+ |
+| 5. K 截断极端 | 2000 高斯同一 tile, 截断 + 排序验证 | 4100+ |
+| 6. 边界条件 | 全零 tile、相机后方、单高斯 | 7+ |
+| 7. 全管线基准 | 1M 高斯端到端, 随机抽样验证 | 4+ |
+
+**累计: 4159 断言全 PASS**, CTest 8/8 PASS (1.59秒)
+
+------
+
 ## 六、 兼容性与接口設計 (Compatibility & Interface Design)
 
 一个顶级的渲染引擎不仅需要底层的性能爆发，还需要优雅的上层应用接口。原生架构保证了向下兼容标准 3DGS 导出的点云模型，并提供类似现代 Python 机器学习框架的流畅调用体验。
